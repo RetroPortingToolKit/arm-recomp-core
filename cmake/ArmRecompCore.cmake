@@ -20,9 +20,11 @@ function(arm_recomp_core_sources out_var profile)
         set(sources
             ${common_sources}
             "${ARM_RECOMP_CORE_ROOT}/profiles/armv5te_nds/arm_codegen.cpp")
+    elseif(profile STREQUAL "armv8a_aarch64")
+        set(sources)
     else()
         message(FATAL_ERROR
-            "Unknown arm-recomp-core profile '${profile}'; expected armv4t, armv4t_gba, or armv5te_nds")
+            "Unknown arm-recomp-core profile '${profile}'; expected armv4t, armv4t_gba, armv5te_nds, or armv8a_aarch64")
     endif()
 
     set(${out_var} "${sources}" PARENT_SCOPE)
@@ -37,9 +39,11 @@ function(arm_recomp_core_include_dirs out_var profile)
         set(include_dirs
             "${ARM_RECOMP_CORE_ROOT}/common"
             "${ARM_RECOMP_CORE_ROOT}/profiles/armv5te_nds")
+    elseif(profile STREQUAL "armv8a_aarch64")
+        set(include_dirs "${ARM_RECOMP_CORE_ROOT}/profiles/armv8a_aarch64")
     else()
         message(FATAL_ERROR
-            "Unknown arm-recomp-core profile '${profile}'; expected armv4t, armv4t_gba, or armv5te_nds")
+            "Unknown arm-recomp-core profile '${profile}'; expected armv4t, armv4t_gba, armv5te_nds, or armv8a_aarch64")
     endif()
 
     list(APPEND include_dirs "${ARM_RECOMP_CORE_ROOT}/include")

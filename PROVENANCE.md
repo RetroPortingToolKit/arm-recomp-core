@@ -25,3 +25,10 @@ candidate snapshot; existing licence grants and third-party notices are
 unchanged.
 Both armv4t_gba and armv5te_nds retain standalone static-library targets in
 CMakeLists.txt; the candidate requires no build restoration.
+
+## AArch64 profile
+
+`profiles/armv8a_aarch64` comes from LASRecomp (MIT, (c) 2026 Peiikai, `LICENSE.LASRecomp` there), revision
+`f637469b2d36ad392f7299983702b102fd54ba86`: `tools/lifter.py`, `tools/simd_c.py`, `runtime/cpu.h`,
+`runtime/simd.h`, `runtime/simd_fp.h`. The movable guest window in `lifter.py` (`DYN_BASE`) came to it from
+LASRecompAndroid by mamcjr (MIT).
