@@ -40,6 +40,9 @@ Profiles:
 - `armv4t_gba`: GBA ARM7TDMI decode/IR/interpreter sources plus the GBA
   codegen profile.
 - `armv5te_nds`: common sources plus the current NDS ARMv5TE codegen profile.
+- `armv8a_aarch64`: AArch64 to C, for Nintendo Switch and other 64-bit code. Python lifter (`lifter.py`,
+  `simd_c.py`) and the headers its output uses (`a64_cpu.h`, `a64_simd.h`); no C++ sources. The consumer
+  finds the functions and supplies the calls declared under "consumer" in `a64_cpu.h`.
 
 Runtime ABIs remain consumer-owned. NDS keeps `runtime_arm.h`, dual-CPU
 dispatch, CP15, live overlays, and bus fast paths in `ndsrecomp`; GBA keeps its
