@@ -16,6 +16,10 @@ encoded immediate count policy and low-byte register count policy. Their carry
 getter observes caller state only for RRX; full-width primitive shifts remain
 available for callers with that wider contract.
 
+`include/arm_recomp/cost_policy.hpp` is how a consumer tells a code generator
+what instructions cost. The default charges one cycle for each. Timing values
+of a console belong to its consumer, not here.
+
 This repository is a source package, not a standalone runtime. Consumers own
 their platform runtime ABI, memory map, generated dispatch tables, scheduler,
 and device models. The shared core owns architecture-facing pieces such as ARM

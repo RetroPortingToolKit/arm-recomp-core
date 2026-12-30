@@ -50,88 +50,6 @@ uint32_t stm_pc_store_value(const Instr& ins) {
     return ((ins.pc + 4u) & ~2u) + 4u;
 }
 
-// True when this op writes PC and is NOT a branch — i.e. it incurs the
-// +2 pipeline-refill surcharge in the interpreter's cycle model (branch
-// refill is already folded into instr_cycle_base). Statically known
-// from the destination register / reg-list, so the codegen folds it into
-// the instruction's fixed cost. Mirrors interpreter.cpp's `wrote_pc &&
-// !branch_op` test.
-bool writes_pc_nonbranch(const Instr& ins) {
-    switch (ins.op) {
-        case IrOp::AND: case IrOp::EOR: case IrOp::SUB: case IrOp::RSB:
-        case IrOp::ADD: case IrOp::ADC: case IrOp::SBC: case IrOp::RSC:
-        case IrOp::ORR: case IrOp::MOV: case IrOp::BIC: case IrOp::MVN:
-            // TST/TEQ/CMP/CMN write no destination, so they are excluded.
-            return ins.rd == 15u;
-        case IrOp::LDR:  case IrOp::LDRB: case IrOp::LDRH:
-        case IrOp::LDRSB: case IrOp::LDRSH:
-            return ins.rd == 15u;
-        case IrOp::LDM:
-            // Empty-list LDM loads PC at the 0x40-stride address; a
-            // non-empty list writes PC only when R15 is in the list.
-            // (STM never writes PC — it is a separate IrOp handled by
-            // the default case below.)
-            return ins.block.reg_list == 0u ||
-                   (ins.block.reg_list & (1u << 15)) != 0u;
-        default:
-            return false;
-    }
-}
-
-// ARM9 combine HAS_DATA (arm9_cycle_combine): true for every op that makes a
-// data-bus (non-code) access — selects melonDS's AddCycles_CD/CDI vs C/CI.
-bool arm9_has_data(IrOp op) {
-    switch (op) {
-        case IrOp::LDR:  case IrOp::LDRB: case IrOp::LDRH:
-        case IrOp::LDRSB: case IrOp::LDRSH:
-        case IrOp::STR:  case IrOp::STRB: case IrOp::STRH:
-        case IrOp::LDM:  case IrOp::STM:
-        case IrOp::LDRD: case IrOp::STRD:
-        case IrOp::SWP:  case IrOp::SWPB:
-            return true;
-        default:
-            return false;
-    }
-}
-
-// ARM7 AddCycles_CDI (loads/read-modify-write) has one internal cycle and
-// slightly different main-RAM overlap from AddCycles_CD (stores).
-bool arm7_is_load(IrOp op) {
-    switch (op) {
-        case IrOp::LDR:  case IrOp::LDRB: case IrOp::LDRH:
-        case IrOp::LDRSB: case IrOp::LDRSH:
-        case IrOp::LDM: case IrOp::LDRD:
-        case IrOp::SWP: case IrOp::SWPB:
-            return true;
-        default:
-            return false;
-    }
-}
-
-// Static ARM9 internal-cycle count (numI) for the combine — melonDS
-// ARMInterpreter*.cpp: +1 for a register-specified shift, a FLAT 1 (S=0) or
-// 3 (S=1) for the classic MUL family (NOT operand-dependent; the ARM7-only
-// mul_wait_cycles path is untouched), +2 for MCR, +3 for MRC. Everything else
-// (including the ARMv5
-// signed xy-multiply family,
-// which really is single-cycle on ARM9) is 0.
-uint32_t arm9_internal_cost(const Instr& ins) {
-    uint32_t n = 0u;
-    if (ins.op2.kind == Op2::Kind::Shifted && ins.op2.shifted.by_register)
-        n += 1u;
-    switch (ins.op) {
-        case IrOp::MUL: case IrOp::MLA:
-        case IrOp::UMULL: case IrOp::UMLAL:
-        case IrOp::SMULL: case IrOp::SMLAL:
-            n += ins.set_flags ? 3u : 1u;
-            break;
-        case IrOp::MCR: n += 2u; break;
-        case IrOp::MRC: n += 3u; break;
-        default: break;
-    }
-    return n;
-}
-
 // ─────────────────────────────────────────────────────────────────────
 // Condition wrapping
 // ─────────────────────────────────────────────────────────────────────
@@ -196,106 +114,23 @@ std::string uniq_suffix(const Instr& ins) {
     return std::string(buf);
 }
 
-// The per-instruction cycle accumulator variable name. Declared in
-// emit_instr; referenced by the body emitters (which add memory/multiply
-// cost) and by the early-exit tick sites so each control-flow path ticks
-// the instruction's cost exactly once.
-std::string cyc_var_for(const Instr& ins) {
-    return "_cyc" + uniq_suffix(ins);
+const arm_recomp::CostPolicy& cost_of(const CodegenCtx& ctx) {
+    return ctx.cost ? *ctx.cost : arm_recomp::CostPolicy::constant();
 }
 
-// ARM9 cycle-combine accumulators (arm9_cycle_combine — see runtime_arm.h).
-// _code holds this instruction's OWN numC (runtime_code_cycles(pc)),
-// computed once, unconditionally (valid even on a runtime cond-fail, where
-// melonDS still charges AddCycles_C() = numC for the skipped fetch). _data
-// sums every runtime_mem_cycles() call this instruction makes (mirrors
-// _cyc's own memory-cost additions, at the same 4 call sites); _int is the
-// static internal-cycle count (arm9_internal_cost, below), assigned once
-// inside the cond guard (0 on cond-fail, matching melonDS's class-C-only
-// skipped-instruction cost). All three are declared in emit_instr alongside
-// _cyc and are dead code on the ARM7 path (never referenced there). BL /
-// BLX_reg / BLX_imm / BL_suffix zero _code (with _data/_int) right where
-// they already zero _cyc, so the fall-through epilogue tick reached after
-// the callee's C-return — which re-evaluates this same ternary — combines
-// to 0 there too, instead of re-adding this instruction's own numC a
-// second time (see arm9_tick_expr's doc comment below).
-std::string code_var_for(const Instr& ins) {
-    return "_code" + uniq_suffix(ins);
-}
-// This instruction's own code-fetch cost (numC). Emits the inline form
-// (recompiler/armv4t/runtime_arm.h: nds_code_numc + NDS_ARM9_CODE_K) rather
-// than a runtime_code_cycles(pc) call: for a fixed pc and instruction-set
-// state the four possible values — one per ARM9 code-timing class — are
-// known here, so the emitted constant carries them and the runtime only
-// supplies which class is in force. nds_code_numc returns EXACTLY what
-// runtime_code_cycles(pc) returns (pinned by
-// runner/tests/code_cycles_fold_test.cpp) and falls back to that call for
-// the ARM7 and stale-publication cases. beads-yjp.70 phase 2A.
-//
-// The Thumb term uses the body's STATIC instruction-set state, exactly as
-// every other pc-relative term in this profile does (operand PC reads use
-// pc+4/pc+8 the same way): a dispatch row is keyed by (addr | thumb), so a
-// Thumb body cannot be entered with CPSR.T clear.
-std::string code_numc_expr(uint32_t pc, bool thumb) {
-    return "nds_code_numc(" + fmt_hex32(pc) + ", NDS_ARM9_CODE_K(" +
-           fmt_hex32(pc) + ", " + (thumb ? "1" : "0") + "))";
-}
-std::string data_var_for(const Instr& ins) {
-    return "_data" + uniq_suffix(ins);
-}
-std::string int_var_for(const Instr& ins) {
-    return "_int" + uniq_suffix(ins);
+// A tick that charges the whole instruction, without the closing newline.
+std::string tick(const CodegenCtx& ctx, const Instr& ins,
+                 arm_recomp::CostExit exit, const std::string& target = "") {
+    return "runtime_tick(" + cost_of(ctx).total(ins, ins.pc, exit, target) +
+           ");";
 }
 
-// Emit the ARM9-vs-ARM7 `runtime_tick` ternary argument. The ARM7 branch is
-// ALWAYS `cyc_var` verbatim — the original flat expression, unchanged. The
-// ARM9 branch calls arm9_cycle_combine with this instruction's OWN numC
-// (`code_expr`), the runtime _data/_int accumulators, and HAS_DATA;
-// `refill_target_expr`, when non-empty, is a C expression for a taken-
-// branch/PC-write TARGET pc and adds melonDS's pipeline-refill term via
-// arm9_refill_cycles(target) on top of the combine. `code_expr` is normally
-// the `_code_<pc>`
-// variable (see code_var_for's doc comment above for why a variable, not
-// an inline runtime_code_cycles(pc) call, is required for correctness).
-std::string arm9_tick_expr_ex(const std::string& code_expr,
-                              const std::string& cyc_var,
-                              const std::string& data_var,
-                              const std::string& int_var, bool has_data,
-                              bool arm7_load,
-                              const std::string& refill_target_expr) {
-    std::ostringstream s;
-    s << "g_nds_active == NDS_ARM9 ? arm9_cycle_combine(" << code_expr << ", "
-      << data_var << ", " << int_var << ", " << (has_data ? "1u" : "0u")
-      << ")";
-    if (!refill_target_expr.empty())
-        s << " + arm9_refill_cycles(" << refill_target_expr << ")";
-    s << " : arm7_cycle_combine(" << cyc_var << ", " << data_var << ", "
-      << (arm7_load ? "1u" : "0u") << ", (" << int_var << " != 0u))";
-    // The legacy ARM7 flat ALU cost already includes its fixed +2 PC-write
-    // refill (writes_pc_nonbranch -> exec_cost += 2), so appending another one
-    // would double-charge MOV/ADD/etc-to-PC. Loads are different:
-    // arm7_cycle_combine reconstructs C/D/I from numC/numD and intentionally
-    // discards the flat cost, so LDR/LDM-to-PC must append the real target
-    // refill here just like ARM9. Direct B/BL/BX use branch_tick_expr.
-    if (!refill_target_expr.empty() && has_data)
-        s << " + arm7_refill_cycles(" << refill_target_expr << ")";
-    return s.str();
-}
-std::string arm9_tick_expr(const Instr& ins, bool has_data,
-                           const std::string& refill_target_expr = "") {
-    return arm9_tick_expr_ex(code_var_for(ins), cyc_var_for(ins),
-                             data_var_for(ins), int_var_for(ins), has_data,
-                             arm7_is_load(ins.op),
-                             refill_target_expr);
-}
-
-// Dedicated B/BL/BX/BLX timing. Both melonDS cores' branch handlers call
-// JumpTo directly: a taken branch pays the target refill, not an additional
-// class cost for its own prefetched instruction.
-std::string branch_tick_expr(const std::string& refill_target_expr) {
-    return "g_nds_active == NDS_ARM9 ? arm9_refill_cycles(" +
-           refill_target_expr + ") : arm7_refill_cycles(" +
-           refill_target_expr + ")";
+// The cost of one data transfer. Emitted before the transfer itself.
+std::string transfer(const CodegenCtx& ctx, const Instr& ins,
+                     const std::string& address, unsigned bytes,
+                     bool sequential, const char* indent) {
+    return cost_of(ctx).transfer(ins, ins.pc, {address, bytes, sequential},
+                                 indent);
 }
 
 Op2Code emit_op2(const Instr& ins, const char* indent) {
@@ -473,31 +308,22 @@ const char* mode_is_priv_non_system_expr() {
 // otherwise route through runtime_dispatch. In both cases also
 // update g_cpu.R[15] so any caller that reads PC after the branch
 // (e.g. via stale stack values) sees the right value.
-std::string emit_direct_branch(uint32_t target, uint32_t branch_pc,
+std::string emit_direct_branch(uint32_t target, const Instr& ins,
                                 bool is_link,
                                 uint32_t link_value, bool thumb_link,
                                 const CodegenCtx& ctx,
                                 const char* indent) {
     std::ostringstream s;
-    // The cycle/code/data/internal accumulators declared by emit_instr for
-    // this branch's PC (emit_direct_branch only has the raw pc, not the
-    // Instr, so rebuild the names the same way cyc_var_for/code_var_for/
-    // data_var_for/int_var_for do).
-    char cycbuf[24];
-    std::snprintf(cycbuf, sizeof(cycbuf), "_cyc_%08X", branch_pc);
-    const std::string cyc(cycbuf);
-    char codebuf[24];
-    std::snprintf(codebuf, sizeof(codebuf), "_code_%08X", branch_pc);
-    const std::string codev(codebuf);
-    char databuf[24];
-    std::snprintf(databuf, sizeof(databuf), "_data_%08X", branch_pc);
-    const std::string datav(databuf);
-    char intbuf[24];
-    std::snprintf(intbuf, sizeof(intbuf), "_int_%08X", branch_pc);
-    const std::string intv(intbuf);
     // B/BL always have a compile-time-known target (no interworking), so the
-    // ARM9 pipeline-refill term uses the static target literal directly.
-    const std::string refill_target = fmt_hex32(target | (thumb_link ? 1u : 0u));
+    // cost policy gets the target as a literal.
+    const uint32_t branch_pc = ins.pc;
+    // Emitted after a charge that precedes a call. Control resumes behind the
+    // call, where the instruction's epilogue charges it again; that second
+    // charge has to be zero.
+    const std::string settle = cost_of(ctx).settle(ins, branch_pc, "");
+    const std::string branch_tick =
+        tick(ctx, ins, arm_recomp::CostExit::Branch,
+             fmt_hex32(target | (thumb_link ? 1u : 0u)));
     // A link call that returns with any other PC was really a tail
     // transfer through the callee, so do not execute link fallthrough.
     if (is_link) {
@@ -520,9 +346,7 @@ std::string emit_direct_branch(uint32_t target, uint32_t branch_pc,
         s << indent << "runtime_trace_event(RUNTIME_TRACE_BRANCH, "
           << fmt_hex32(branch_pc) << ", " << fmt_hex32(target)
           << ", 0u, 0u);\n";
-        s << indent << "runtime_tick("
-          << branch_tick_expr(refill_target)
-          << ");\n";
+        s << indent << branch_tick << "\n";
         s << indent << "if (runtime_unwinding()) return;\n";
         // Preemption point: every intra-function branch target is a
         // dispatch entry (taken branches previously dispatched to it), so
@@ -547,14 +371,10 @@ std::string emit_direct_branch(uint32_t target, uint32_t branch_pc,
         // execution just continues with LR set; a host C call would
         // execute the suffix once as a callee and then fall through
         // to it again. It is still a taken branch architecturally, so charge
-        // the refill here and clear the accumulators before the ordinary
-        // fall-through epilogue.
-        s << indent << "runtime_tick("
-          << branch_tick_expr(refill_target)
-          << ");\n";
+        // it as one here and settle before the ordinary fall-through epilogue.
+        s << indent << branch_tick << "\n";
         s << indent << "if (runtime_unwinding()) return;\n";
-        s << indent << cyc << " = 0u; " << codev << " = 0u; " << datav
-          << " = 0u; " << intv << " = 0u;\n";
+        s << indent << settle;
         return s.str();
     }
     // ── Tiny-leaf body inlining (beads-yjp.67) ──────────────────────────
@@ -616,8 +436,6 @@ std::string emit_direct_branch(uint32_t target, uint32_t branch_pc,
         if (leaf) {
         char slot[64];
         std::snprintf(slot, sizeof slot, "_lnk_%08X_c", branch_pc);
-        const std::string zero_accums = cyc + " = 0u; " + codev + " = 0u; " +
-            datav + " = 0u; " + intv + " = 0u;";
         const std::string transfer = ctx.trace_live_transfers
             ? (std::string("runtime_live_transfer(") + fmt_hex32(branch_pc) +
                ", " + fmt_hex32(target) + ", NDS_LIVE_TRANSFER_BL);")
@@ -626,15 +444,14 @@ std::string emit_direct_branch(uint32_t target, uint32_t branch_pc,
           << fmt_hex32(target | (thumb_link ? 1u : 0u)) << ", 0};\n";
         s << indent << "  if (runtime_inline_leaf_admit(&" << slot << ", "
           << leaf->owner_symbol << ")) {\n";
-        s << indent << "    runtime_tick(" << branch_tick_expr(refill_target)
-          << ");\n";
+        s << indent << "    " << branch_tick << "\n";
         s << indent << "    if (runtime_unwinding()) return;\n";
-        s << indent << "    " << zero_accums << "\n";
+        s << indent << "    " << settle;
         if (!transfer.empty()) s << indent << "    " << transfer << "\n";
         // Each body instruction was emitted by the ordinary per-instruction
         // path above, so it publishes its own R15, counts, fingerprints,
         // yields and ticks exactly as the standalone body does. The whole
-        // expansion sits in its own C block, which scopes the accumulator
+        // expansion sits in its own C block, which scopes the cost account
         // declarations so the same leaf may be inlined many times in one
         // enclosing function.
         s << body_text.str();
@@ -643,8 +460,9 @@ std::string emit_direct_branch(uint32_t target, uint32_t branch_pc,
         // instruction instead of returning, and must therefore not run
         // emit_instr's instruction-boundary epilogue (which would republish
         // R15 as terminator_pc+4 and tick the branch cost a second time).
+        // It has no cost account of its own.
         // Everything else is the BX lowering verbatim: interworking from
-        // bit 0, the taken-branch refill, the unwind check.
+        // bit 0, the taken-branch cost, the unwind check.
         //
         // No call-return-stack push was made for this call, so there is no
         // pop either: if LR is not the return address this expansion was
@@ -665,7 +483,16 @@ std::string emit_direct_branch(uint32_t target, uint32_t branch_pc,
           << " & 1u) ? ~1u : ~3u);\n";
         s << indent << "    if (" << bxv
           << " & 1u) g_cpu.cpsr |= CPSR_T_BIT; else g_cpu.cpsr &= ~CPSR_T_BIT;\n";
-        s << indent << "    runtime_tick(" << branch_tick_expr(bxv) << ");\n";
+        Instr terminator{};
+        terminator.op = IrOp::BX;
+        terminator.cond = Cond::AL;
+        terminator.pc = leaf->terminator_pc;
+        terminator.thumb = leaf->thumb;
+        terminator.rm = 14;
+        s << indent << "    runtime_tick("
+          << cost_of(ctx).unopened(terminator, terminator.pc,
+                                   arm_recomp::CostExit::Branch, bxv)
+          << ");\n";
         s << indent << "    if (runtime_unwinding()) return;\n";
         s << indent << "    if (g_cpu.R[15] != " << fmt_hex32(link_value & ~1u)
           << ") {\n";
@@ -676,16 +503,15 @@ std::string emit_direct_branch(uint32_t target, uint32_t branch_pc,
         s << indent << "      runtime_dispatch_with_exchange(" << bxv
           << "); return;\n";
         s << indent << "    }\n";
-        // Fall through: R15 is the return address and the accumulators are
-        // zero, so emit_instr's epilogue for this BL ticks nothing and
+        // Fall through: R15 is the return address and the BL's account is
+        // settled, so emit_instr's epilogue for it ticks nothing and
         // republishes the same R15.
         s << indent << "  } else {\n";
         s << indent << "    runtime_call_push_return("
           << fmt_hex32(link_value & ~1u) << ");\n";
-        s << indent << "    runtime_tick(" << branch_tick_expr(refill_target)
-          << ");\n";
+        s << indent << "    " << branch_tick << "\n";
         s << indent << "    if (runtime_unwinding()) return;\n";
-        s << indent << "    " << zero_accums << "\n";
+        s << indent << "    " << settle;
         if (!transfer.empty()) s << indent << "    " << transfer << "\n";
         s << indent << "    runtime_link_call(&" << slot << ");\n";
         s << indent << "    if (runtime_unwinding()) return;\n";
@@ -704,25 +530,13 @@ std::string emit_direct_branch(uint32_t target, uint32_t branch_pc,
           << fmt_hex32(link_value & ~1u) << ");\n";
     }
 
-    // Branch executes here: pump its fixed cost before transferring, so
-    // the PPU/IRQ boundary lands between this branch and the target —
-    // matching the interpreter (pump branch cost, then check IRQ at the
-    // next boundary). For a link call (BL / BL_suffix) zero _cyc after,
-    // so the fall-through epilogue tick (reached when the callee C-
-    // returns) does not double-count.
-    s << indent << "runtime_tick("
-      << branch_tick_expr(refill_target)
-      << ");\n";
+    // Branch executes here: charge it before transferring, so the device
+    // and IRQ boundary lands between this branch and the target, as it does
+    // in the interpreter.
+    s << indent << branch_tick << "\n";
     s << indent << "if (runtime_unwinding()) return;\n";
     if (is_link) {
-        // Zero ALL THREE combine accumulators (not just _cyc) so the
-        // fall-through epilogue tick reached after the callee's C-return
-        // (this is a BL: control resumes here, see the is_link comment
-        // below) evaluates arm9_cycle_combine(0, 0, 0, 0) = 0 for ARM9 too,
-        // instead of re-deriving a fresh nonzero numC(own pc) — see
-        // code_var_for's doc comment.
-        s << indent << cyc << " = 0u; " << codev << " = 0u; " << datav
-          << " = 0u; " << intv << " = 0u;\n";
+        s << indent << settle;
     }
 
     const std::string* name = nullptr;
@@ -947,14 +761,11 @@ bool emit_data_processing(std::ostringstream& body, const Instr& ins,
             const std::string return_target =
                 "(" + r_var + " | ((g_cpu.cpsr & CPSR_T_BIT) ? 1u : 0u))";
             const std::string exception_tick =
-                "g_nds_active == NDS_ARM9 ? arm9_cycle_combine(" +
-                code_var_for(ins) + ", " + data_var_for(ins) + ", " +
-                int_var_for(ins) + ", 0u) + arm9_refill_cycles(" +
-                return_target + ") : (1u + " + code_var_for(ins) +
-                " + arm7_refill_cycles(" + return_target + "))";
+                tick(ctx, ins, arm_recomp::CostExit::ExceptionReturn,
+                     return_target);
             body << indent << "if (" << mode_is_priv_non_system_expr() << ") {\n"
                  << indent << "    runtime_exception_return(" << r_var << ");\n"
-                 << indent << "    runtime_tick(" << exception_tick << ");\n"
+                 << indent << "    " << exception_tick << "\n"
                  << indent << "    return;\n"
                  << indent << "}\n";
         }
@@ -1018,14 +829,13 @@ bool emit_data_processing(std::ostringstream& body, const Instr& ins,
             body << indent << "uint32_t " << pc_var << " = " << r_var
                  << (ins.thumb ? " & ~1u" : " & ~3u") << ";\n";
             body << indent << "g_cpu.R[15] = " << pc_var << ";\n";
-            // PC write completes the instruction; tick its cost (incl.
-            // the +2 refill folded into _cyc for ARM7) before transferring.
-            // ARM9: DP-to-PC never interworks (CPSR.T is unchanged), so
-            // pc_var is already the correct-mode target for the refill.
-            body << indent << "runtime_tick("
-                 << arm9_tick_expr(ins, false,
-                                   "(" + pc_var + (ins.thumb ? " | 1u)" : ")"))
-                 << ");\n";
+            // PC write completes the instruction; tick its cost before
+            // transferring. A data-processing write to PC never interworks
+            // (CPSR.T is unchanged), so the target keeps this state.
+            body << indent
+                 << tick(ctx, ins, arm_recomp::CostExit::WritesPc,
+                         "(" + pc_var + (ins.thumb ? " | 1u)" : ")"))
+                 << "\n";
             body << indent << "if (runtime_unwinding()) return;\n";
             if (is_lr_return) {
                 body << indent << "if (runtime_call_should_return("
@@ -1056,12 +866,12 @@ bool emit_branch(std::ostringstream& body, const Instr& ins,
                  const CodegenCtx& ctx, const char* indent) {
     switch (ins.op) {
         case IrOp::B:
-            body << emit_direct_branch(ins.branch_target, ins.pc, false, 0,
+            body << emit_direct_branch(ins.branch_target, ins, false, 0,
                                        ins.thumb, ctx, indent);
             return true;
         case IrOp::BL: {
             uint32_t link = ins.pc + (ins.thumb ? 2u : 4u);
-            body << emit_direct_branch(ins.branch_target, ins.pc, true, link,
+            body << emit_direct_branch(ins.branch_target, ins, true, link,
                                        ins.thumb, ctx, indent);
             return true;
         }
@@ -1075,15 +885,11 @@ bool emit_branch(std::ostringstream& body, const Instr& ins,
             body << indent << "if (" << target_var
                  << " & 1u) g_cpu.cpsr |= CPSR_T_BIT; else g_cpu.cpsr &= ~CPSR_T_BIT;\n";
             // BX always transfers; tick its cost before either the C-
-            // return or the dispatch path (both exit the function). CPSR.T
-            // for the ARM9 refill's target-numC is set AFTER this tick (by
-            // interworking, below) — target_var&~1u is the correct-mode
-            // target address regardless, but the combine's internal Thumb-
-            // odd-half check may see the stale (pre-exchange) CPSR.T; see
-            // the report's "hard site" note.
-            body << indent << "runtime_tick("
-                 << branch_tick_expr(target_var)
-                 << ");\n";
+            // return or the dispatch path (both exit the function). Bit 0 of
+            // the target tells the policy the state it enters.
+            body << indent
+                 << tick(ctx, ins, arm_recomp::CostExit::Branch, target_var)
+                 << "\n";
             body << indent << "if (runtime_unwinding()) return;\n";
             if (ins.rm == 14 || ctx.force_bx_c_return) {
                 // `bx lr` — the AAPCS function-return idiom. In the
@@ -1133,21 +939,13 @@ bool emit_branch(std::ostringstream& body, const Instr& ins,
                  << fmt_hex32(return_pc) << ");\n";
             body << indent << "if (" << target_var
                  << " & 1u) g_cpu.cpsr |= CPSR_T_BIT; else g_cpu.cpsr &= ~CPSR_T_BIT;\n";
-            // CPSR.T staleness caveat: same as BX above (interworking
-            // happens inside runtime_dispatch_with_exchange, after this
-            // tick).
-            body << indent << "runtime_tick("
-                 << branch_tick_expr(target_var)
-                 << ");\n";
+            body << indent
+                 << tick(ctx, ins, arm_recomp::CostExit::Branch, target_var)
+                 << "\n";
             body << indent << "if (runtime_unwinding()) return;\n";
-            // Zero ALL combine accumulators (not just _cyc): control resumes
-            // here after the callee's C-return (BLX_reg is a CALL), and the
-            // fall-through epilogue tick reached then must combine to 0 for
-            // ARM9 too, not re-derive a fresh nonzero numC — see
-            // code_var_for's doc comment.
-            body << indent << cyc_var_for(ins) << " = 0u; " << code_var_for(ins)
-                 << " = 0u; " << data_var_for(ins) << " = 0u; "
-                 << int_var_for(ins) << " = 0u;\n";
+            // BLX is a call: control resumes here after the callee's C
+            // return, and the epilogue must not charge it a second time.
+            body << cost_of(ctx).settle(ins, ins.pc, indent);
             if (ctx.trace_live_transfers)
                 body << indent << "runtime_live_transfer(" << fmt_hex32(ins.pc)
                      << ", " << target_var
@@ -1172,18 +970,15 @@ bool emit_branch(std::ostringstream& body, const Instr& ins,
             body << indent << "runtime_call_push_return("
                  << fmt_hex32(link) << ");\n";
             body << indent << "g_cpu.cpsr |= CPSR_T_BIT;\n";
-            // BLX_imm's target is a compile-time constant, so the ARM9
-            // refill can use the static literal directly. CPSR.T staleness
-            // caveat: same as BX/BLX_reg (interworking happens inside
-            // runtime_dispatch_with_exchange, after this tick).
-            body << indent << "runtime_tick("
-                 << branch_tick_expr(fmt_hex32(tgt))
-                 << ");\n";
+            // BLX_imm's target is a compile-time constant, so the policy
+            // gets it as a literal.
+            body << indent
+                 << tick(ctx, ins, arm_recomp::CostExit::Branch,
+                         fmt_hex32(tgt))
+                 << "\n";
             body << indent << "if (runtime_unwinding()) return;\n";
-            // Zero ALL combine accumulators — see the BLX_reg comment above.
-            body << indent << cyc_var_for(ins) << " = 0u; " << code_var_for(ins)
-                 << " = 0u; " << data_var_for(ins) << " = 0u; "
-                 << int_var_for(ins) << " = 0u;\n";
+            // A call; see BLX_reg above.
+            body << cost_of(ctx).settle(ins, ins.pc, indent);
             if (ctx.trace_live_transfers)
                 body << indent << "runtime_live_transfer(" << fmt_hex32(ins.pc)
                      << ", " << fmt_hex32(tgt)
@@ -1223,25 +1018,15 @@ bool emit_branch(std::ostringstream& body, const Instr& ins,
                  << fmt_hex32(new_lr & ~1u) << ");\n";
             if (blx)
                 body << indent << "g_cpu.cpsr &= ~CPSR_T_BIT;\n";
-            // Pump the call's cost before transferring; zero ALL combine
-            // accumulators so the fall-through epilogue tick (after the
-            // callee C-returns) does not double-count — for ARM7 that's just
-            // _cyc; for ARM9 it's _cyc/_code/_data/_int together, so the
-            // epilogue's combine call there evaluates to 0 too (see
-            // code_var_for's doc comment). target_var is already masked to
-            // the correct-mode address (~3u if this BL_suffix is a THUMB BLX
-            // to ARM, ~1u if it stays THUMB); the blx (ARM-switch) case has
-            // the same CPSR.T-staleness caveat as BX/BLX_reg/BLX_imm above
-            // (interworking happens inside runtime_dispatch_with_exchange,
-            // after this tick) — the plain-BL (stays THUMB) case has none.
-            body << indent << "runtime_tick("
-                 << branch_tick_expr(
-                                   blx ? target_var : "(" + target_var + " | 1u)")
-                 << ");\n";
+            // Charge the call before transferring, then settle; see BLX_reg
+            // above. target_var is already masked for the state it enters
+            // (~3u for a THUMB BLX to ARM, ~1u when it stays THUMB).
+            body << indent
+                 << tick(ctx, ins, arm_recomp::CostExit::Branch,
+                         blx ? target_var : "(" + target_var + " | 1u)")
+                 << "\n";
             body << indent << "if (runtime_unwinding()) return;\n";
-            body << indent << cyc_var_for(ins) << " = 0u; " << code_var_for(ins)
-                 << " = 0u; " << data_var_for(ins) << " = 0u; "
-                 << int_var_for(ins) << " = 0u;\n";
+            body << cost_of(ctx).settle(ins, ins.pc, indent);
             // BLX switches to ARM (target is even → clears CPSR.T); plain
             // BL stays THUMB.
             if (ctx.trace_live_transfers)
@@ -1294,17 +1079,15 @@ bool emit_memory(std::ostringstream& body, const Instr& ins,
                      : (base_var + " - " + off_var))
          << ";\n";
 
-    // Region-aware data-access cost (single N access at the effective
-    // address; width follows the op, like the interpreter's mem_cycles).
+    // One nonsequential transfer at the effective address; the width follows
+    // the op.
     unsigned access_w = 4u;
     switch (ins.op) {
         case IrOp::LDRB: case IrOp::STRB: case IrOp::LDRSB: access_w = 1u; break;
         case IrOp::LDRH: case IrOp::STRH: case IrOp::LDRSH: access_w = 2u; break;
         default: access_w = 4u; break;
     }
-    body << indent << "{ uint32_t _m = runtime_mem_cycles(" << ea_var << ", "
-         << access_w << "u, 0u); " << cyc_var_for(ins) << " += _m; "
-         << data_var_for(ins) << " += _m; }\n";
+    body << transfer(ctx, ins, ea_var, access_w, false, indent);
 
     bool is_load = (ins.op == IrOp::LDR || ins.op == IrOp::LDRB ||
                     ins.op == IrOp::LDRH || ins.op == IrOp::LDRSB ||
@@ -1361,12 +1144,9 @@ bool emit_memory(std::ostringstream& body, const Instr& ins,
             body << indent << "g_cpu.R[15] = " << val_var << " & ~1u;\n";
             body << indent << "if (" << val_var
                  << " & 1u) g_cpu.cpsr |= CPSR_T_BIT; else g_cpu.cpsr &= ~CPSR_T_BIT;\n";
-            // CPSR.T is already set to the target mode (just above), so the
-            // ARM9 refill's numC(target) sees the correct mode — no
-            // staleness caveat here (unlike the BX/BLX family).
-            body << indent << "runtime_tick("
-                 << arm9_tick_expr(ins, true, val_var)
-                 << ");\n";
+            body << indent
+                 << tick(ctx, ins, arm_recomp::CostExit::WritesPc, val_var)
+                 << "\n";
             body << indent << "if (runtime_unwinding()) return;\n";
             if (ctx.trace_live_transfers)
                 body << indent << "runtime_live_transfer(" << fmt_hex32(ins.pc)
@@ -1444,9 +1224,7 @@ bool emit_block_transfer(std::ostringstream& body, const Instr& ins,
         }
         // Empty-list LDM/STM performs a single N access at the
         // 0x40-stride address (interpreter parity).
-        body << indent << "{ uint32_t _m = runtime_mem_cycles(" << addr_var
-             << " & ~3u, 4u, 0u); " << cyc_var_for(ins) << " += _m; "
-             << data_var_for(ins) << " += _m; }\n";
+        body << transfer(ctx, ins, addr_var + " & ~3u", 4u, false, indent);
         if (blk.load) {
             std::string pcv = "_pc" + sfx;
             body << indent << "uint32_t " << pcv
@@ -1458,19 +1236,19 @@ bool emit_block_transfer(std::ostringstream& body, const Instr& ins,
             if (blk.s_bit) {
                 body << indent << "if (" << mode_is_priv_non_system_expr()
                      << ") { runtime_exception_return(" << pcv
-                     << " & ~1u); runtime_tick("
-                     << arm9_tick_expr(ins, true,
-                         "((" + pcv + " & ~1u) | ((g_cpu.cpsr & CPSR_T_BIT) ? 1u : 0u))")
-                     << "); return; }\n";
+                     << " & ~1u); "
+                     << tick(ctx, ins, arm_recomp::CostExit::ExceptionReturn,
+                             "((" + pcv + " & ~1u) | ((g_cpu.cpsr & CPSR_T_BIT) ? 1u : 0u))")
+                     << " return; }\n";
             }
             body << indent << "g_cpu.R[15] = " << pcv << " & ~1u;\n";
             body << indent << "if (" << pcv
                  << " & 1u) g_cpu.cpsr |= CPSR_T_BIT; else g_cpu.cpsr &= ~CPSR_T_BIT;\n";
             // CPSR.T is already set to the target mode (just above) — no
             // staleness caveat here.
-            body << indent << "runtime_tick("
-                 << arm9_tick_expr(ins, true, pcv)
-                 << ");\n";
+            body << indent
+                 << tick(ctx, ins, arm_recomp::CostExit::WritesPc, pcv)
+                 << "\n";
             body << indent << "if (runtime_unwinding()) return;\n";
             if (ctx.trace_live_transfers)
                 body << indent << "runtime_live_transfer(" << fmt_hex32(ins.pc)
@@ -1517,18 +1295,15 @@ bool emit_block_transfer(std::ostringstream& body, const Instr& ins,
     bool pc_in_list = (blk.reg_list & (1u << 15)) != 0;
 
     // First access is non-sequential (N), each subsequent access is
-    // sequential (S). Matches the interpreter's per-register cost loop,
-    // which matters over slow regions (e.g. EWRAM: 6 N vs 3 S per word).
+    // sequential (S), as in the interpreter.
     bool first_access = true;
     std::string pc_var;
 
     // Iterate registers in ascending order.
     for (int r = 0; r < 16; ++r) {
         if (!(blk.reg_list & (1u << r))) continue;
-        body << indent << "{ uint32_t _m = runtime_mem_cycles(" << addr_var
-             << " & ~3u, 4u, " << (first_access ? "0u" : "1u") << "); "
-             << cyc_var_for(ins) << " += _m; " << data_var_for(ins)
-             << " += _m; }\n";
+        body << transfer(ctx, ins, addr_var + " & ~3u", 4u, !first_access,
+                         indent);
         first_access = false;
         if (blk.load) {
             if (r == 15) {
@@ -1539,10 +1314,10 @@ bool emit_block_transfer(std::ostringstream& body, const Instr& ins,
                 if (blk.s_bit) {
                     body << indent << "if (" << mode_is_priv_non_system_expr()
                          << ") { runtime_exception_return(" << pcv
-                         << " & ~1u); runtime_tick("
-                         << arm9_tick_expr(ins, true,
-                             "((" + pcv + " & ~1u) | ((g_cpu.cpsr & CPSR_T_BIT) ? 1u : 0u))")
-                         << "); return; }\n";
+                         << " & ~1u); "
+                         << tick(ctx, ins, arm_recomp::CostExit::ExceptionReturn,
+                                 "((" + pcv + " & ~1u) | ((g_cpu.cpsr & CPSR_T_BIT) ? 1u : 0u))")
+                         << " return; }\n";
                 }
                 body << indent << "g_cpu.R[15] = " << pcv << " & ~1u;\n";
                 body << indent << "if (" << pcv
@@ -1597,13 +1372,10 @@ bool emit_block_transfer(std::ostringstream& body, const Instr& ins,
         // jump (state-machine dispatch, jump tables popped from
         // arbitrary memory). Those still need runtime_dispatch.
         // Every path here exits the function, so tick the accumulated
-        // cost once before any of them. CPSR.T was already set to the
-        // target mode inside the loop's r==15 iteration (r==15 is always
-        // the last iteration — ascending order, and pc_in_list guarantees
-        // it ran), so no staleness caveat here.
-        body << indent << "runtime_tick("
-             << arm9_tick_expr(ins, true, pc_var)
-             << ");\n";
+        // cost once before any of them.
+        body << indent
+             << tick(ctx, ins, arm_recomp::CostExit::WritesPc, pc_var)
+             << "\n";
         body << indent << "if (runtime_unwinding()) return;\n";
             if (blk.rn == 13) {
                 body << indent << "if (runtime_call_should_return(g_cpu.R[15])) return;\n";
@@ -1626,17 +1398,15 @@ bool emit_block_transfer(std::ostringstream& body, const Instr& ins,
 }
 
 bool emit_multiply(std::ostringstream& body, const Instr& ins,
-                   const char* indent) {
+                   const CodegenCtx& ctx, const char* indent) {
     std::string sfx = uniq_suffix(ins);
     auto rd = static_cast<unsigned>(ins.rd);
     auto rn = static_cast<unsigned>(ins.rn);
     auto rm = static_cast<unsigned>(ins.rm);
     auto rs = static_cast<unsigned>(ins.rs);
+    body << cost_of(ctx).multiply(ins, ins.pc, indent);
     switch (ins.op) {
         case IrOp::MUL: {
-            body << indent << cyc_var_for(ins) << " += runtime_mul_cycles(g_cpu.R["
-                 << (ins.thumb ? rm : rs) << "], "
-                 << (ins.thumb ? "0u" : "1u") << ", 0u);\n";
             std::string rv = "_r" + sfx;
             body << indent << "uint32_t " << rv << " = g_cpu.R[" << rm
                  << "] * g_cpu.R[" << rs << "];\n";
@@ -1645,8 +1415,6 @@ bool emit_multiply(std::ostringstream& body, const Instr& ins,
             return true;
         }
         case IrOp::MLA: {
-            body << indent << cyc_var_for(ins)
-                 << " += runtime_mul_cycles(g_cpu.R[" << rs << "], 1u, 1u);\n";
             std::string rv = "_r" + sfx;
             body << indent << "uint32_t " << rv << " = g_cpu.R[" << rm
                  << "] * g_cpu.R[" << rs << "] + g_cpu.R[" << rn << "];\n";
@@ -1655,8 +1423,6 @@ bool emit_multiply(std::ostringstream& body, const Instr& ins,
             return true;
         }
         case IrOp::UMULL: {
-            body << indent << cyc_var_for(ins)
-                 << " += runtime_mul_cycles(g_cpu.R[" << rs << "], 0u, 1u);\n";
             std::string pv = "_p" + sfx;
             body << indent << "uint64_t " << pv << " = (uint64_t)g_cpu.R["
                  << rm << "] * (uint64_t)g_cpu.R[" << rs << "];\n";
@@ -1671,8 +1437,6 @@ bool emit_multiply(std::ostringstream& body, const Instr& ins,
             return true;
         }
         case IrOp::UMLAL: {
-            body << indent << cyc_var_for(ins)
-                 << " += runtime_mul_cycles(g_cpu.R[" << rs << "], 0u, 2u);\n";
             std::string pv = "_p" + sfx;
             std::string av = "_acc" + sfx;
             std::string sv = "_sum" + sfx;
@@ -1692,8 +1456,6 @@ bool emit_multiply(std::ostringstream& body, const Instr& ins,
             return true;
         }
         case IrOp::SMULL: {
-            body << indent << cyc_var_for(ins)
-                 << " += runtime_mul_cycles(g_cpu.R[" << rs << "], 1u, 1u);\n";
             std::string pv = "_p" + sfx;
             body << indent << "int64_t " << pv << " = (int64_t)(int32_t)g_cpu.R["
                  << rm << "] * (int64_t)(int32_t)g_cpu.R[" << rs << "];\n";
@@ -1708,8 +1470,6 @@ bool emit_multiply(std::ostringstream& body, const Instr& ins,
             return true;
         }
         case IrOp::SMLAL: {
-            body << indent << cyc_var_for(ins)
-                 << " += runtime_mul_cycles(g_cpu.R[" << rs << "], 1u, 2u);\n";
             std::string pv = "_p" + sfx;
             std::string av = "_acc" + sfx;
             std::string sv = "_sum" + sfx;
@@ -1733,16 +1493,14 @@ bool emit_multiply(std::ostringstream& body, const Instr& ins,
 }
 
 bool emit_swap(std::ostringstream& body, const Instr& ins,
-               const char* indent) {
+               const CodegenCtx& ctx, const char* indent) {
     std::string sfx = uniq_suffix(ins);
     if (ins.op == IrOp::SWP) {
         std::string av = "_a" + sfx;
         std::string ov = "_o" + sfx;
         body << indent << "uint32_t " << av << " = g_cpu.R["
              << static_cast<unsigned>(ins.rn) << "];\n";
-        body << indent << "{ uint32_t _m = runtime_mem_cycles(" << av
-             << " & ~3u, 4u, 0u); " << cyc_var_for(ins) << " += _m; "
-             << data_var_for(ins) << " += _m; }\n";
+        body << transfer(ctx, ins, av + " & ~3u", 4u, false, indent);
         body << indent << "uint32_t " << ov
              << " = bus_read_u32(" << av << " & ~3u);\n";
         body << indent << "{ uint32_t _rot = (" << av << " & 3u) * 8u; "
@@ -1751,9 +1509,7 @@ bool emit_swap(std::ostringstream& body, const Instr& ins,
         body << indent << "runtime_trace_event(RUNTIME_TRACE_MEM_WRITE, "
              << fmt_hex32(ins.pc) << ", " << av << " & ~3u, g_cpu.R["
              << static_cast<unsigned>(ins.rm) << "], 4u);\n";
-        body << indent << "{ uint32_t _m = runtime_mem_cycles(" << av
-             << " & ~3u, 4u, 0u); " << cyc_var_for(ins) << " += _m; "
-             << data_var_for(ins) << " += _m; }\n";
+        body << transfer(ctx, ins, av + " & ~3u", 4u, false, indent);
         body << indent << "bus_write_u32(" << av << " & ~3u, g_cpu.R["
              << static_cast<unsigned>(ins.rm) << "]);\n";
         body << indent << "g_cpu.R[" << static_cast<unsigned>(ins.rd)
@@ -1765,16 +1521,12 @@ bool emit_swap(std::ostringstream& body, const Instr& ins,
         std::string ov = "_o" + sfx;
         body << indent << "uint32_t " << av << " = g_cpu.R["
              << static_cast<unsigned>(ins.rn) << "];\n";
-        body << indent << "{ uint32_t _m = runtime_mem_cycles(" << av
-             << ", 1u, 0u); " << cyc_var_for(ins) << " += _m; "
-             << data_var_for(ins) << " += _m; }\n";
+        body << transfer(ctx, ins, av, 1u, false, indent);
         body << indent << "uint8_t " << ov << " = bus_read_u8(" << av << ");\n";
         body << indent << "runtime_trace_event(RUNTIME_TRACE_MEM_WRITE, "
              << fmt_hex32(ins.pc) << ", " << av << ", (uint32_t)(g_cpu.R["
              << static_cast<unsigned>(ins.rm) << "] & 0xFFu), 1u);\n";
-        body << indent << "{ uint32_t _m = runtime_mem_cycles(" << av
-             << ", 1u, 0u); " << cyc_var_for(ins) << " += _m; "
-             << data_var_for(ins) << " += _m; }\n";
+        body << transfer(ctx, ins, av, 1u, false, indent);
         body << indent << "bus_write_u8(" << av << ", (uint8_t)(g_cpu.R["
              << static_cast<unsigned>(ins.rm) << "] & 0xFFu));\n";
         body << indent << "g_cpu.R[" << static_cast<unsigned>(ins.rd)
@@ -1877,7 +1629,7 @@ bool emit_psr(std::ostringstream& body, const Instr& ins,
 }
 
 bool emit_doubleword(std::ostringstream& body, const Instr& ins,
-                     const char* indent) {
+                     const CodegenCtx& ctx, const char* indent) {
     // LDRD/STRD (ARMv5TE): transfer the register pair Rd, Rd+1 at the
     // effective address and EA+4. Reuses the LDR/STR addressing mode.
     const auto& mem = ins.mem;
@@ -1902,12 +1654,9 @@ bool emit_doubleword(std::ostringstream& body, const Instr& ins,
          << ";\n";
 
     // Two word accesses: first non-sequential, second sequential.
-    body << indent << "{ uint32_t _m = runtime_mem_cycles(" << ea_var
-         << " & ~3u, 4u, 0u); " << cyc_var_for(ins) << " += _m; "
-         << data_var_for(ins) << " += _m; }\n";
-    body << indent << "{ uint32_t _m = runtime_mem_cycles((" << ea_var
-         << " & ~3u) + 4u, 4u, 1u); " << cyc_var_for(ins) << " += _m; "
-         << data_var_for(ins) << " += _m; }\n";
+    body << transfer(ctx, ins, ea_var + " & ~3u", 4u, false, indent);
+    body << transfer(ctx, ins, "(" + ea_var + " & ~3u) + 4u", 4u, true,
+                     indent);
 
     unsigned rd = ins.rd;
     unsigned rd1 = (ins.rd + 1u) & 15u;
@@ -2140,9 +1889,8 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
     }
 
     if (cond_never(ins.cond)) {
-        // Never executes, but the instruction is still fetched: charge
-        // the 1S fetch and advance PC, matching the interpreter's
-        // condition-failed path (cycles_out = 1).
+        // Never executes, but the instruction is still fetched: charge the
+        // policy's cost for that and advance PC.
         std::ostringstream s;
         s << "    /* cond NV: never executes */\n";
         // Count + fingerprint at the current pc (pre-advance) so the armed
@@ -2153,17 +1901,8 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
         s << "    if (g_insn_hook_armed) runtime_insn_slow();\n";
         s << "    g_cpu.R[15] = "
           << fmt_hex32(ins.pc + (ins.thumb ? 2u : 4u)) << ";\n";
-        // No _cyc/_data/_int accumulators exist on this early-return path (a
-        // statically-NV instruction never executes at all), so numC is
-        // computed inline (no double-tick risk here — there is no callee
-        // C-return / fall-through epilogue on this path, it always returns
-        // immediately). ARM9 combines as class C (numI=0, has_data=0 ->
-        // cost=numC) with a literal "1u" ARM7 fallback — the identical value
-        // the old flat `runtime_tick(1u)` used for both CPUs, so ARM7 is
-        // byte-for-byte unchanged.
         s << "    runtime_tick("
-          << arm9_tick_expr_ex(code_numc_expr(ins.pc, ins.thumb),
-                               "1u", "0u", "0u", false, false, "")
+          << cost_of(ctx).unopened(ins, ins.pc, arm_recomp::CostExit::Next, "")
           << ");\n";
         return s.str();
     }
@@ -2182,52 +1921,18 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
     os << "    ++g_insn_count[g_nds_active];\n";
     os << "    if (g_insn_hook_armed) runtime_insn_slow();\n";
 
-    // Per-instruction cycle accumulator. Starts at the cond-fail cost
-    // (1S fetch); the cond-pass block raises it to the full execute cost,
-    // and memory/multiply ops add their runtime-dependent component. A
-    // single runtime_tick(_cyc) at the instruction boundary (epilogue
-    // below) pumps the PPU/audio/timers and delivers any pending IRQ —
-    // matching the interpreter oracle, which pumps the full cost AFTER
-    // executing and checks IRQs at the next boundary.
-    const std::string cyc_var = cyc_var_for(ins);
-    const std::string code_var = code_var_for(ins);
-    const std::string data_var = data_var_for(ins);
-    const std::string int_var = int_var_for(ins);
-    os << "    uint32_t " << cyc_var << " = 1u;\n";
-    // ARM9 combine accumulators (arm9_cycle_combine — melonDS AddCycles_C/
-    // CI/CD/CDI). Declared here (unconditionally, like _cyc) so they are
-    // visible at the epilogue tick outside the cond guard below. _code is
-    // this instruction's own numC, valid regardless of whether cond passes
-    // (melonDS still fetches — and charges AddCycles_C() for — a condition-
-    // failed instruction). _data/_int stay 0 unless cond passes (assigned/
-    // accumulated only inside the guard), so a runtime cond-fail combines as
-    // class C (numC only) — matching melonDS exactly. All three are dead
-    // code on the ARM7 path.
-    os << "    uint32_t " << code_var << " = "
-       << code_numc_expr(ins.pc, ins.thumb) << ";\n";
-    os << "    uint32_t " << data_var << " = 0u;\n";
-    os << "    uint32_t " << int_var << " = 0u;\n";
+    // The cost account. The policy declares it here, outside the condition,
+    // because the tick at the instruction boundary (epilogue below) reads it
+    // whether or not the condition passed. That tick pumps the devices and
+    // delivers any pending IRQ, after the instruction has executed.
+    const arm_recomp::CostPolicy& cost = cost_of(ctx);
+    os << cost.open(ins, ins.pc, "    ");
 
     emit_cond_open(os, ins.cond);
     const char* indent = indent_for(ins.cond);
 
-    // Static execute cost = base (fetch + internal cycles; branch refill
-    // folded in) + register-shift surcharge + non-branch PC-write refill.
-    // Mirrors interpreter.cpp's cost assembly. SWI ticks its own 3 cycles
-    // inside runtime_swi (after masking IRQs), so it leaves _cyc at the
-    // fetch baseline (used only on the cond-fail path).
-    if (ins.op != IrOp::SWI) {
-        uint32_t exec_cost = instr_cycle_base(ins.op);
-        if (ins.op2.kind == Op2::Kind::Shifted &&
-            ins.op2.shifted.by_register) {
-            exec_cost += 1u;  // extra shifter I-cycle (register-specified shift)
-        }
-        if (writes_pc_nonbranch(ins)) {
-            exec_cost += 2u;  // pipeline refill
-        }
-        os << indent << cyc_var << " = " << exec_cost << "u;\n";
-        os << indent << int_var << " = " << arm9_internal_cost(ins) << "u;\n";
-    }
+    // runtime_swi charges a SWI itself, after it has masked IRQs.
+    os << cost.execute(ins, ins.pc, indent);
 
     bool ok = false;
 
@@ -2250,7 +1955,7 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
             ok = emit_memory(os, ins, ctx, indent);
             break;
         case IrOp::LDRD: case IrOp::STRD:
-            ok = emit_doubleword(os, ins, indent);
+            ok = emit_doubleword(os, ins, ctx, indent);
             break;
         case IrOp::CLZ:
             ok = emit_clz(os, ins, indent);
@@ -2273,10 +1978,10 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
         case IrOp::MUL: case IrOp::MLA:
         case IrOp::UMULL: case IrOp::UMLAL:
         case IrOp::SMULL: case IrOp::SMLAL:
-            ok = emit_multiply(os, ins, indent);
+            ok = emit_multiply(os, ins, ctx, indent);
             break;
         case IrOp::SWP: case IrOp::SWPB:
-            ok = emit_swap(os, ins, indent);
+            ok = emit_swap(os, ins, ctx, indent);
             break;
         case IrOp::MRS: case IrOp::MSR:
             ok = emit_psr(os, ins, ctx, indent);
@@ -2305,17 +2010,12 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
     // pending IRQ delivered by the tick saves the correct return address
     // (the stacked LR must match the interpreter, or IWRAM diverges),
     // then pump the accumulated cost. Branch / PC-write / SWI ops have
-    // already set R15 and ticked _cyc before returning, so for them this
-    // is dead code; it is the live path for fall-through ops and the
-    // cond-fail case (where _cyc is the 1-cycle fetch baseline).
+    // already set R15 and ticked before returning, so for them this is dead
+    // code; it is the live path for fall-through ops and for an instruction
+    // whose condition failed.
     os << "    g_cpu.R[15] = "
        << fmt_hex32(ins.pc + (ins.thumb ? 2u : 4u)) << ";\n";
-    // Every PC-writing op (branch or non-branch) already ticked and returned
-    // above, so this site never sees a taken branch / PC write — no refill
-    // term. has_data reflects whether THIS op (if it in fact executed —
-    // cond-fail leaves _data/_int at 0, see above) made a data-bus access.
-    os << "    runtime_tick("
-       << arm9_tick_expr(ins, arm9_has_data(ins.op)) << ");\n";
+    os << "    " << tick(ctx, ins, arm_recomp::CostExit::Next) << "\n";
     // An IRQ handler may have reached the scheduler cap and unwound through
     // runtime_tick(). Do not let the interrupted generated body continue and
     // overwrite the handler's resumable PC.

@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "arm_ir.h"
+#include "arm_recomp/cost_policy.hpp"
 
 namespace armv4t {
 
@@ -88,6 +89,8 @@ struct CodegenCtx {
     // Incremented once per emitted inline expansion, so the emitter can
     // report how many BL sites were inlined rather than asserting it.
     unsigned* inline_leaf_sites = nullptr;
+    // What instructions cost. Null selects CostPolicy::constant().
+    const arm_recomp::CostPolicy* cost = nullptr;
 };
 
 class ArmCodegen {
