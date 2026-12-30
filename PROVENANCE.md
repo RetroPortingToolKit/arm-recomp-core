@@ -26,9 +26,12 @@ projects:
   ndsrecomp carries the DS costs, under GPL-3.0-or-later.
 - `mul_wait_cycles` in `common/arm_ir.cpp` and `profiles/armv4t_gba/arm_ir.cpp`,
   from the multiply wait macros in mGBA's `isa-inlines.h` (Copyright Jeffrey
-  Pfau). These two functions are under the
-  [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/), not MIT. They are
-  to be replaced by an implementation written from ARM's documentation.
+  Pfau), which are under the
+  [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/). It was replaced on
+  2026-12-30 by `include/arm_recomp/multiply_cycles.hpp`, written from ARM DDI
+  0210C, 6.20, and, for the unsigned long multiplies, GBATEK. Its author (Claude
+  Opus 5.6) worked from a description in prose and those documents, and opened
+  neither the old function nor an emulator's source.
 
 Earlier revisions in this repository's history still contain both passages
 under a label that says MIT. That label did not apply to them.

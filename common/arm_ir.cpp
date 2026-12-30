@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "condition_codes.h"
+#include "../include/arm_recomp/multiply_cycles.hpp"
 
 namespace armv4t {
 
@@ -164,34 +165,12 @@ uint32_t instr_cycle_base(IrOp op) noexcept {
     }
 }
 
+// m plus the cycles that an accumulate or a long multiply adds (Table 6-23 of
+// ARM DDI 0210C: MUL S+mI, MLA and MULL S+(m+1)I, MLAL S+(m+2)I). The S cycle
+// is in instr_cycle_base().
 uint32_t mul_wait_cycles(uint32_t rs_value, bool signed_variant,
                          uint32_t extra) noexcept {
-    uint32_t wait = extra;
-    if (signed_variant) {
-        // Early-terminate on leading all-0s OR all-1s (the multiplier is
-        // treated as signed).
-        if ((rs_value & 0xFFFFFF00u) == 0xFFFFFF00u || !(rs_value & 0xFFFFFF00u)) {
-            wait += 1;
-        } else if ((rs_value & 0xFFFF0000u) == 0xFFFF0000u || !(rs_value & 0xFFFF0000u)) {
-            wait += 2;
-        } else if ((rs_value & 0xFF000000u) == 0xFF000000u || !(rs_value & 0xFF000000u)) {
-            wait += 3;
-        } else {
-            wait += 4;
-        }
-    } else {
-        // Unsigned long multiply: early-terminate on leading all-0s only.
-        if (!(rs_value & 0xFFFFFF00u)) {
-            wait += 1;
-        } else if (!(rs_value & 0xFFFF0000u)) {
-            wait += 2;
-        } else if (!(rs_value & 0xFF000000u)) {
-            wait += 3;
-        } else {
-            wait += 4;
-        }
-    }
-    return wait;
+    return arm_recomp::multiplier_cycles(rs_value, signed_variant) + extra;
 }
 
 namespace {

@@ -40,4 +40,14 @@ if(ARM_RECOMP_CORE_BUILD_TESTS)
     add_executable(cost_policy_test tests/cost_policy_test.cpp)
     target_link_libraries(cost_policy_test PRIVATE arm_recomp_armv5te_nds)
     add_test(NAME cost_policy_test COMMAND cost_policy_test)
+
+    # mul_wait_cycles has a definition in common and one in armv4t_gba.
+    foreach(definition common profiles/armv4t_gba)
+        string(REGEX REPLACE ".*/" "" suffix ${definition})
+        add_executable(mul_wait_${suffix}_test tests/mul_wait_test.cpp
+            ${definition}/arm_ir.cpp)
+        target_include_directories(mul_wait_${suffix}_test PRIVATE ${definition})
+        target_compile_features(mul_wait_${suffix}_test PRIVATE cxx_std_20)
+        add_test(NAME mul_wait_${suffix}_test COMMAND mul_wait_${suffix}_test)
+    endforeach()
 endif()
