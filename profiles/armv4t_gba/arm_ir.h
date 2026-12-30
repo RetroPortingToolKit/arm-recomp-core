@@ -121,7 +121,8 @@ uint32_t instr_cycle_base(IrOp op) noexcept;
 // callers add the fetch wait states of the executing code region on top:
 // S for every instruction, N instead of S when this returns true, and an
 // N+S pair of the destination region after any PC write. SWP/SWPB are
-// deliberately excluded (mGBA isa-arm.c charges no N adjust for them).
+// deliberately excluded; the only basis for that is an emulator used as an
+// oracle (mGBA).
 bool next_fetch_nonsequential(IrOp op) noexcept;
 
 // ARM7TDMI multiply m-cycle count for the multiplier operand `rs_value`.

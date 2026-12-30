@@ -89,9 +89,9 @@ typedef struct RuntimeTraceEntry {
 // GBA bus wait states, read directly by generated code for the fetch cost
 // of each instruction and owned by the concrete bus (one per machine). Every
 // entry is the number of wait cycles on top of the single base bus cycle of
-// one access in region `addr >> 24`, the same convention as mGBA's
-// waitstates tables: n = non-sequential, s = sequential, 16/32 = access
-// width. ROM/SRAM entries follow WAITCNT, EWRAM follows the internal memory
+// one access in region `addr >> 24` (GBATEK, 4000204h WAITCNT: an access takes
+// one clock cycle plus its waitstates): n = non-sequential, s = sequential,
+// 16/32 = access width. ROM/SRAM entries follow WAITCNT, EWRAM follows the internal memory
 // control register; the rest are fixed by the bus widths.
 typedef struct RuntimeWaitTable {
     uint8_t n16[16];

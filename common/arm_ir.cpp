@@ -113,10 +113,9 @@ uint32_t instr_cycle_base(IrOp op) noexcept {
             return 1;  // THUMB BL upper half only seeds LR; no PC write
 
         // Memory ops: fetch + internal/turnaround (per-access N/S cycles
-        // are added at execute time via Bus::access_cycles). Matches the
-        // interpreter's mGBA-derived model:
-        //   LDR/LDM: prefetch + per-access waitstate + trailing I.
-        //   STR/STM: prefetch + per-access waitstate (no extra trailing I).
+        // are added at execute time via Bus::access_cycles). ARM DDI 0210C,
+        // 6.20: LDR S+N+I, LDM nS+N+I, STR 2N, STM (n-1)S+2N. So loads
+        // carry the internal cycle here and stores do not.
         case IrOp::LDR:   case IrOp::LDRB:
         case IrOp::LDRH:  case IrOp::LDRSB: case IrOp::LDRSH:
             return 2;
@@ -134,7 +133,7 @@ uint32_t instr_cycle_base(IrOp op) noexcept {
             return 3;  // 1S+1I + extra trailing cycle
 
         // MUL family: prefetch here; execute adds the operand-dependent
-        // ARM_WAIT_*MUL cycles via mul_wait_cycles().
+        // internal cycles via mul_wait_cycles().
         case IrOp::MUL:
         case IrOp::MLA: case IrOp::UMULL: case IrOp::SMULL:
         case IrOp::UMLAL: case IrOp::SMLAL:

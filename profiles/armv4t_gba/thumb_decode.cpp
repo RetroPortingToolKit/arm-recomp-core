@@ -115,12 +115,9 @@ Instr ThumbDecoder::fmt3_alu_imm(uint16_t hw, uint32_t pc) {
 // with the shift type selected by op and `by_register = true` so
 // the shifter pulls the count from Rs[7:0] at execute time.
 //
-// Previously these four ops mapped to a plain LSL-by-0, which is
-// just a copy from Rs to Rd and produces the wrong result for any
-// non-zero shift. Found via the mGBA oracle lockstep harness at
-// BIOS instruction #38209 (`ROR R3, R4` with R3=0x18, R4=3 → real
-// ROR result 3, but our decoder produced R3 = R4 = 3 via the wrong
-// MOV path, with completely wrong flags).
+// See ARM DDI 0100I, chapter A7: LSL (2), LSR (2), ASR (2) and ROR.
+// Without this special case the four ops would decode as LSL by 0,
+// a copy from Rs to Rd with the wrong flags.
 Instr ThumbDecoder::fmt4_alu_reg(uint16_t hw, uint32_t pc) {
     Instr i; zero_instr(i, hw, pc);
     uint32_t op = bits(hw, 9, 6);
@@ -145,8 +142,7 @@ Instr ThumbDecoder::fmt4_alu_reg(uint16_t hw, uint32_t pc) {
     // `RSB Rd, Rs, #0` — Rn = Rs (subtraction source), Op2 = 0
     // (immediate). The default "Rn = Rd, Op2 = Rs" path computes
     // Rs - Rd instead, which is wrong (e.g., NEG R0,R0 with R0=0x7E
-    // gives 0 instead of 0xFFFFFF82). Found via oracle lockstep at
-    // BIOS instruction #570503.
+    // gives 0 instead of 0xFFFFFF82). See ARM DDI 0100I, chapter A7: NEG.
     if (op == 9) {
         i.rn = rs;
         i.op2.kind = Op2::Kind::Imm;

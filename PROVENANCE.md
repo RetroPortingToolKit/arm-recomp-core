@@ -3,9 +3,49 @@
 Initial contents were extracted from `mstan/ndsrecomp`'s
 `recompiler/armv4t` directory.
 
-The implementation is project-authored clean-room code for ARM/Thumb decode,
-IR, interpretation, and C code emission. Platform runtimes and generated game
-code are intentionally outside this repository.
+The ARM/Thumb decode, IR, interpretation and C code emission are written for
+this project, except where a section below says otherwise. Platform runtimes and
+generated game code are intentionally outside this repository.
+
+## Emulators
+
+mGBA (MPL-2.0) and melonDS (GPL-3.0-or-later) served as oracles: the
+interpreter's results were compared with theirs. Where a behaviour has no other
+basis than such a comparison, a comment at that place says so. Where a public
+document gives the rule, the comment names the document.
+
+An audit on 2026-12-30 found two passages that follow the source code of these
+projects:
+
+- DS cycle costs in `profiles/armv5te_nds/arm_codegen.cpp`, from melonDS:
+  which instructions pay for a code fetch, data accesses and internal cycles,
+  how these are combined, and the internal cycles of some instructions. They
+  were removed on 2026-12-30, because the MIT label was wrong for them and
+  because costs of one console do not belong here. The code generator now asks
+  a policy that the consumer supplies (`include/arm_recomp/cost_policy.hpp`).
+  ndsrecomp carries the DS costs, under GPL-3.0-or-later.
+- `mul_wait_cycles` in `common/arm_ir.cpp` and `profiles/armv4t_gba/arm_ir.cpp`,
+  from the multiply wait macros in mGBA's `isa-inlines.h` (Copyright Jeffrey
+  Pfau). These two functions are under the
+  [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/), not MIT. They are
+  to be replaced by an implementation written from ARM's documentation.
+
+Earlier revisions in this repository's history still contain both passages
+under a label that says MIT. That label did not apply to them.
+
+## Contributors
+
+All commits are by Matthew Stanley, except:
+
+- Fabio Celeste: `a8802bb` (2026-09-13), `profiles/armv4t_gba/arm_codegen.cpp`
+- James Doyle: `451580e` (2026-10-11), `profiles/armv4t_gba/arm_codegen.cpp`
+  and `.h`
+- DarthM: `9ae42c6` (2026-11-05), `common/interpreter_impl.h`
+
+The repository was under the MIT License when they contributed. The section on
+the AArch64 profile names the authors of that code.
+
+## ALU primitives
 
 The reusable ALU primitives derive from this core's existing common and GBA
 instruction helpers. The portable sign-extension, instruction-operand shift and unsigned arithmetic-shift

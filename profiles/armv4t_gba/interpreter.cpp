@@ -442,7 +442,8 @@ Interpreter::Result Interpreter::step(CPUState& cpu, Bus& bus, const Instr& i,
     int32_t stall_delta = 0;
     // Only CPU data accesses below the cartridge space let the prefetch
     // buffer keep fetching opcodes; a ROM/SRAM data access owns the
-    // GamePak bus (mGBA memory.c: `address < GBA_BASE_ROM0`).
+    // GamePak bus (GBATEK, GBA GamePak Prefetch: the buffer fills while the
+    // CPU is not using the bus).
     auto stall = [&](uint32_t wait, uint32_t addr) {
         if (addr < 0x08000000u) {
             stall_delta += bus.prefetch_stall(static_cast<int32_t>(wait),
@@ -922,9 +923,10 @@ Interpreter::Result Interpreter::step(CPUState& cpu, Bus& bus, const Instr& i,
         // ── Swap (atomic) ─────────────────────────────────────────
         case IrOp::SWP: {
             uint32_t addr = cpu.R[i.rn];
-            // 1S+2N+1I: the read (with the trailing I) then the write, each
-            // a non-sequential access with its own prefetch stall (mGBA
-            // isa-arm.c SWP: load32 then store32, no fetch N/S adjust).
+            // ARM DDI 0210C, 6.20: S+2N+I. The read, with the internal cycle,
+            // and the write each let the prefetch buffer run on their own.
+            // The fetch that follows stays sequential; the only basis for
+            // that is an emulator used as an oracle (mGBA).
             const uint32_t access = bus.access_cycles(addr & ~3u, 4, false);
             mem_cycles += 2u * access;
             stall(access + 1u, addr);
@@ -1108,9 +1110,8 @@ Interpreter::Result Interpreter::step(CPUState& cpu, Bus& bus, const Instr& i,
     //   base (fetch + internal cycles per cycle_cost_base)
     // + mem_cycles (data-access cycles accumulated by LDR/STR/LDM/
     //   STM/SWP execute paths via bus.access_cycles)
-    // + 1I if op2 is a register-shifted operand (mGBA matches
-    //   ARM7TDMI's behaviour here: ALU with shift-by-register adds
-    //   one internal cycle for the shifter)
+    // + 1I if op2 is a register-shifted operand (ARM DDI 0210C, 6.20:
+    //   data processing S, +I for SHIFT(Rs))
     // + pipeline refill (+2) for any non-branch op that wrote PC.
     // Branches (B/BL/BX/BL_*) fold the refill into base.
     if (cycles_out) {

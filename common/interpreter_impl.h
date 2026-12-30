@@ -114,8 +114,9 @@ void enter_irq(State& cpu, uint32_t return_address) {
     // returns to `return_address`).
     cpu.R[14]     = return_address + 4u;
 
-    // CPSR for the handler: ARM state, IRQ and FIQ disabled (low byte 0xD2,
-    // matching melonDS ARM::TriggerIRQ and the hardware exception entry).
+    // CPSR for the handler: ARM state, IRQ mode, IRQs disabled. Setting F as
+    // well follows an emulator used as an oracle (melonDS). It is not
+    // documented behaviour: ARM DDI 0100I, A2.6.8 leaves F unchanged.
     cpu.cpsr.t = false;
     cpu.cpsr.i = true;
     cpu.cpsr.f = true;
@@ -823,10 +824,11 @@ Interpreter::Result step(State& cpu, Bus& bus, const Instr& i,
         // ── Multiply (32-bit) ──────────────────────────────────────
         case IrOp::MUL: {
             uint32_t wait_operand = i.thumb ? cpu.R[i.rm] : cpu.R[i.rs];
-            // ARM7 Thumb MUL uses the original destination as its multiplier
-            // timing operand, but unlike ARM-state MUL it does not signed-
-            // early-terminate 0xFFxxxxxx values. melonDS T_MUL_REG counts
-            // significant unsigned bytes, so 0xFFFFFF00 takes four I cycles.
+            // Thumb MUL terminates early on the old value of the destination
+            // (GBATEK, THUMB.4: "depending on MSBs of incoming Rd value").
+            // That leading ones do not count here, as they do in ARM state,
+            // has no documented source. The only basis is an emulator used as
+            // an oracle (melonDS).
             extra_cycles += mul_wait_cycles(wait_operand,
                                             /*signed=*/!i.thumb, 0);
             uint32_t r = cpu.R[i.rm] * cpu.R[i.rs];
@@ -1042,9 +1044,8 @@ Interpreter::Result step(State& cpu, Bus& bus, const Instr& i,
         // ── Swap (atomic) ─────────────────────────────────────────
         case IrOp::SWP: {
             uint32_t addr = cpu.R[i.rn];
-            // ARM SWP performs two non-sequential bus transactions at the
-            // same address. melonDS saves the read DataCycles, performs a
-            // normal (nonseq) write, then adds the saved read cost.
+            // Two non-sequential transfers at the same address, a read and
+            // then a write (ARM DDI 0210C, 6.20: SWP S+2N+I).
             mem_cycles += bus.access_cycles(addr & ~3u, 4, false);
             uint32_t orig = bus.read32(addr & ~3u);
             uint32_t rot = (addr & 3u) * 8u;
@@ -1252,9 +1253,8 @@ Interpreter::Result step(State& cpu, Bus& bus, const Instr& i,
     //   base (fetch + internal cycles per cycle_cost_base)
     // + mem_cycles (data-access cycles accumulated by LDR/STR/LDM/
     //   STM/SWP execute paths via bus.access_cycles)
-    // + 1I if op2 is a register-shifted operand (mGBA matches
-    //   ARM7TDMI's behaviour here: ALU with shift-by-register adds
-    //   one internal cycle for the shifter)
+    // + 1I if op2 is a register-shifted operand (ARM DDI 0210C, 6.20:
+    //   data processing S, +I for SHIFT(Rs))
     // + pipeline refill (+2) for any non-branch op that wrote PC.
     // Branches (B/BL/BX/BL_*) fold the refill into base.
     if (cycles_out) {
