@@ -75,3 +75,16 @@ CMakeLists.txt; the candidate requires no build restoration.
 `f637469b2d36ad392f7299983702b102fd54ba86`: `tools/lifter.py`, `tools/simd_c.py`, `runtime/cpu.h`,
 `runtime/simd.h`, `runtime/simd_fp.h`. The movable guest window in `lifter.py` (`DYN_BASE`) came to it from
 LASRecompAndroid by mamcjr (MIT).
+
+## Functions
+
+`function/` is new project-authored code on this core's decoders and IR. The rules of discovery
+(evidence ranking, trial and withdrawal of guesses) and the shape of the emitted functions (guest
+registers in locals, direct calls with a test of the return address, entries at safepoints, a runner
+that resumes a function in the middle) come from Matthew Stanley's own ARM11 recompiler work, which
+he contributes under this repository's MIT License. They are written anew here, apart from a few small
+helpers in `function_abi.h` that are unchanged from that code: `fn_ror`, `fn_clz`, `fn_lsl_by` and
+`fn_lsr_by` (there under other names), and the macros `FN_LIKELY`, `FN_UNLIKELY`, `FN_INLINE` and
+`FN_ABI`. He has relicensed them under the MIT License as well ([LICENSE-SCOPE.md](LICENSE-SCOPE.md)).
+Other sources: the ARM Architecture Reference Manual, the procedure call standard, and this core's
+interpreter, which says what each instruction does. It contains no cycle costs: it asks `cost_policy.hpp`.

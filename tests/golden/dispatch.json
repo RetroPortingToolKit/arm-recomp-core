@@ -1,0 +1,118 @@
+{
+ "armv4t": {
+  "caller": {
+   "calls": 9013,
+   "calls_by_table": 2815,
+   "came_back": 4774,
+   "instructions": 1546703,
+   "jumps": 25355,
+   "jumps_by_table": 1050
+  },
+  "overlay a": {
+   "calls": 12647,
+   "calls_by_table": 3048,
+   "came_back": 5861,
+   "instructions": 4416916,
+   "jumps": 73310,
+   "jumps_by_table": 5153
+  },
+  "overlay b": {
+   "calls": 7180,
+   "calls_by_table": 1281,
+   "came_back": 3720,
+   "instructions": 2904736,
+   "jumps": 39901,
+   "jumps_by_table": 1988
+  },
+  "plain": {
+   "calls": 40434,
+   "calls_by_table": 7917,
+   "came_back": 19667,
+   "instructions": 15061713,
+   "jumps": 243392,
+   "jumps_by_table": 18068
+  },
+  "twin a": {
+   "calls": 36,
+   "calls_by_table": 6,
+   "came_back": 24,
+   "instructions": 21263,
+   "jumps": 338,
+   "jumps_by_table": 15
+  },
+  "twin b": {
+   "calls": 71,
+   "calls_by_table": 2,
+   "came_back": 48,
+   "instructions": 24138,
+   "jumps": 621,
+   "jumps_by_table": 13
+  },
+  "vectors": {
+   "calls": 407,
+   "calls_by_table": 26,
+   "came_back": 289,
+   "instructions": 98777,
+   "jumps": 2466,
+   "jumps_by_table": 45
+  }
+ },
+ "armv5te": {
+  "caller": {
+   "calls": 9709,
+   "calls_by_table": 2631,
+   "came_back": 4137,
+   "instructions": 1578192,
+   "jumps": 34993,
+   "jumps_by_table": 2051
+  },
+  "overlay a": {
+   "calls": 17343,
+   "calls_by_table": 3716,
+   "came_back": 6615,
+   "instructions": 5370634,
+   "jumps": 133277,
+   "jumps_by_table": 7687
+  },
+  "overlay b": {
+   "calls": 6729,
+   "calls_by_table": 1984,
+   "came_back": 3103,
+   "instructions": 2114108,
+   "jumps": 32380,
+   "jumps_by_table": 2280
+  },
+  "plain": {
+   "calls": 57502,
+   "calls_by_table": 13604,
+   "came_back": 22798,
+   "instructions": 16957245,
+   "jumps": 381839,
+   "jumps_by_table": 31689
+  },
+  "twin a": {
+   "calls": 49,
+   "calls_by_table": 9,
+   "came_back": 29,
+   "instructions": 19011,
+   "jumps": 436,
+   "jumps_by_table": 11
+  },
+  "twin b": {
+   "calls": 104,
+   "calls_by_table": 8,
+   "came_back": 51,
+   "instructions": 24129,
+   "jumps": 528,
+   "jumps_by_table": 26
+  },
+  "vectors": {
+   "calls": 434,
+   "calls_by_table": 30,
+   "came_back": 282,
+   "instructions": 98778,
+   "jumps": 2762,
+   "jumps_by_table": 84
+  }
+ }
+}
